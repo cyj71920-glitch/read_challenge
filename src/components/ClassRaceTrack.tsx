@@ -7,6 +7,7 @@ import confetti from 'canvas-confetti';
 interface ClassRaceTrackProps {
   posts: Post[];
   roster: StudentRosterItem[];
+  raceCounts?: Record<string, number>;
   currentMonth: number | 'all';
   onOpenSubmitModal: () => void;
 }
@@ -14,6 +15,7 @@ interface ClassRaceTrackProps {
 export const ClassRaceTrack: React.FC<ClassRaceTrackProps> = ({
   posts,
   roster,
+  raceCounts,
   currentMonth,
   onOpenSubmitModal,
 }) => {
@@ -50,8 +52,8 @@ export const ClassRaceTrack: React.FC<ClassRaceTrackProps> = ({
     classMap.forEach((val, classKey) => {
       const [g, c] = classKey.split('-').map(Number);
       const classPosts = activePosts.filter((p) => p.grade === g && p.classNum === c);
-      const uniqueSubmitters = new Set(classPosts.map((p) => `${p.studentNum}_${p.studentName.trim()}`));
-      val.submitted = uniqueSubmitters.size;
+      const uniqueSubmitters = new Set(classPosts.map((p) => p.participantKey || `${p.studentNum}_${p.studentName || ''}`));
+      val.submitted = currentMonth === 'all' && raceCounts ? (raceCounts[classKey] || 0) : uniqueSubmitters.size;
     });
 
     const list: ClassRaceItem[] = [];
@@ -89,7 +91,7 @@ export const ClassRaceTrack: React.FC<ClassRaceTrackProps> = ({
     });
 
     return list;
-  }, [posts, roster, currentMonth, selectedGrade]);
+  }, [posts, roster, currentMonth, selectedGrade, raceCounts]);
 
   const topClass = raceData[0];
 
@@ -409,3 +411,4 @@ export const ClassRaceTrack: React.FC<ClassRaceTrackProps> = ({
     </div>
   );
 };
+

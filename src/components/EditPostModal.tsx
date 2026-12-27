@@ -78,8 +78,8 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
 
       setGrade(post.grade);
       setClassNum(post.classNum);
-      setStudentNum(String(post.studentNum));
-      setStudentName(post.studentName);
+      setStudentNum(post.studentNum == null ? '' : String(post.studentNum));
+      setStudentName(post.studentName || '');
       setBookTitle(post.bookTitle);
       setBookAuthor(post.bookAuthor || '');
       setContent(post.content);
@@ -212,11 +212,11 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
   const handleUpdateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!studentName.trim()) {
+    if (!post.identityHidden && !studentName.trim()) {
       onErrorToast('이름 입력 필요', '학생 이름을 입력해주세요.');
       return;
     }
-    if (!studentNum || Number(studentNum) < 1) {
+    if (!post.identityHidden && (!studentNum || Number(studentNum) < 1)) {
       onErrorToast('번호 입력 필요', '올바른 학생 번호를 입력해주세요.');
       return;
     }
@@ -246,8 +246,7 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
       const updatePayload: Partial<Post> & { newPassword?: string } = {
         grade: Number(grade),
         classNum: Number(classNum),
-        studentNum: Number(studentNum),
-        studentName: studentName.trim(),
+        ...(!post.identityHidden ? { studentNum: Number(studentNum), studentName: studentName.trim() } : {}),
         bookTitle: bookTitle.trim(),
         bookAuthor: bookAuthor.trim(),
         content: content.trim(),
@@ -320,7 +319,7 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
               <p className="text-xs font-bold text-black/80">
                 {step === 'verify'
                   ? '글을 작성할 때 설정한 4자리 숫자 비밀번호를 입력해주세요'
-                  : `${post.studentName} 학생의 독서 챌린지 인증글 수정`}
+                  : `${post.studentName || '익명'} 학생의 독서 챌린지 인증글 수정`}
               </p>
             </div>
           </div>
@@ -343,7 +342,7 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
                   {post.month}월 챌린지
                 </span>
                 <span className="font-black text-xs text-slate-600">
-                  {post.grade}학년 {post.classNum}반 {post.studentNum}번 {post.studentName}
+                  {post.grade}학년 {post.classNum}반 {post.studentNum != null && ` ${post.studentNum}번`} {post.studentName || '익명'}
                 </span>
               </div>
               <div className="flex items-center gap-2 font-black text-sm text-black">
@@ -493,7 +492,8 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
                   </select>
                 </div>
 
-                <div>
+                {!post.identityHidden && <>
+<div>
                   <label className="block text-xs font-black text-black mb-1">번호</label>
                   <input
                     id="edit-input-student-num"
@@ -518,6 +518,7 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
                     required
                   />
                 </div>
+</>}
               </div>
             </div>
 
@@ -786,3 +787,4 @@ export const EditPostModal: React.FC<EditPostModalProps> = ({
     </div>
   );
 };
+

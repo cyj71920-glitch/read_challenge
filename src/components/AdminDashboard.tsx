@@ -26,7 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { Post, StudentRosterItem, GasConfig, ChallengeMonthInfo, AdminOverrideType, PostEditHistoryItem, CommentEditHistoryItem } from '../types';
-import { CHALLENGE_MONTHS, GAS_SCRIPT_TEMPLATE } from '../data/challenges';
+import { CHALLENGE_MONTHS } from '../data/challenges';
 import { StudentRosterManager } from './StudentRosterManager';
 import { ConfirmModal } from './ConfirmModal';
 import { api } from '../services/api';
@@ -37,8 +37,8 @@ interface AdminDashboardProps {
   roster: StudentRosterItem[];
   currentMonth: number | 'all';
   challenges: ChallengeMonthInfo[];
-  onUpdateChallenges: (updated: ChallengeMonthInfo[]) => void;
-  onResetChallenges: () => void;
+  onUpdateChallenges: (updated: ChallengeMonthInfo[]) => Promise<void>;
+  onResetChallenges: () => Promise<void>;
   onUpdateRoster?: (newRoster: StudentRosterItem[]) => void;
   onResetRoster?: () => void;
   onDeletePost: (postId: string) => void;
@@ -157,6 +157,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [editTheme, setEditTheme] = useState<string>(currentEditChallenge?.theme || '');
   const [editBadge, setEditBadge] = useState<string>(currentEditChallenge?.badge || '');
   const [editIsOpen, setEditIsOpen] = useState<boolean>(currentEditChallenge?.isOpen ?? true);
+  const [editShowIdentity, setEditShowIdentity] = useState(currentEditChallenge?.showStudentIdentity === true);
+  const [savingChallenge, setSavingChallenge] = useState(false);
   const [editAdminOverride, setEditAdminOverride] = useState<AdminOverrideType>(currentEditChallenge?.adminOverride || 'auto');
   const [editUnlockDate, setEditUnlockDate] = useState<string>(currentEditChallenge?.unlockDate || '');
   const [editMissionDesc, setEditMissionDesc] = useState<string>(currentEditChallenge?.missionDescription || '');
@@ -175,6 +177,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setEditBadge(target.badge);
       setEditIsOpen(target.isOpen ?? (m === 9));
       setEditAdminOverride(target.adminOverride || 'auto');
+      setEditShowIdentity(target.showStudentIdentity === true);
       setEditUnlockDate(target.unlockDate || `${m}월 1일`);
       setEditMissionDesc(target.missionDescription);
       setEditTips(target.tips && target.tips.length > 0 ? [...target.tips] : ['', '', '']);
@@ -183,8 +186,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleSaveChallenge = (e: React.FormEvent) => {
+  useEffect(() => { handleSelectEditMonth(selectedEditMonth); }, [currentEditChallenge]);
+
+  const handleSaveChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingChallenge) return;
     const updatedList = challenges.map((c) => {
       if (c.month === selectedEditMonth) {
         return {
@@ -195,6 +201,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           badge: editBadge.trim(),
           isOpen: editAdminOverride === 'force_open' || (editAdminOverride === 'auto' && editIsOpen),
           adminOverride: editAdminOverride,
+          showStudentIdentity: editShowIdentity,
           unlockDate: editUnlockDate.trim() || `${selectedEditMonth}월 1일`,
           missionDescription: editMissionDesc.trim(),
           tips: editTips.filter((t) => t.trim().length > 0),
@@ -207,8 +214,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return c;
     });
 
-    onUpdateChallenges(updatedList);
-    onToast('success', `${selectedEditMonth}월 챌린지 저장 완료!`, '학생용 배너와 미션 안내에 실시간 반영되었습니다.');
+    setSavingChallenge(true);
+    try {
+      await onUpdateChallenges(updatedList);
+      onToast('success', `${selectedEditMonth}월 챌린지 저장 완료!`, 'GAS에 저장되었습니다.');
+    } catch (error: any) {
+      onToast('error', '저장 실패', error.message);
+    } finally { setSavingChallenge(false); }
   };
 
   // In-app Confirm Modal State (Non-blocking, iframe-safe)
@@ -237,11 +249,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       subMessage: '현재 수정 중인 미션 설명 및 키워드가 초기 권장 미션으로 되돌아갑니다.',
       confirmLabel: '복원하기',
       isDestructive: false,
-      onConfirm: () => {
-        const updatedList = challenges.map((c) => (c.month === selectedEditMonth ? { ...defaultItem } : c));
-        onUpdateChallenges(updatedList);
-        handleSelectEditMonth(selectedEditMonth);
-        onToast('info', '초기화 완료', `${selectedEditMonth}월 챌린지가 기본값으로 복원되었습니다.`);
+      onConfirm: async () => {
+        const updatedList = challenges.map((c) => (c.month === selectedEditMonth ? { ...defaultItem, showStudentIdentity: false } : c));
+        try { await onUpdateChallenges(updatedList); onToast('info', '초기화 완료', `${selectedEditMonth}월 챌린지가 기본값으로 복원되었습니다.`); }
+        catch (error: any) { onToast('error', '초기화 실패', error.message); }
       },
     });
   };
@@ -334,7 +345,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     // Unique participants this month
     const monthParticipants = new Set(
-      monthPosts.map((p) => `${p.grade}-${p.classNum}-${p.studentNum}-${p.studentName.trim()}`)
+      monthPosts.map((p) => `${p.grade}-${p.classNum}-${p.studentNum}-${(p.studentName || '').trim()}`)
     );
 
     const totalStudents = roster.length > 0 ? roster.length : 180;
@@ -358,7 +369,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         (p) =>
           p.grade === student.grade &&
           p.classNum === student.classNum &&
-          (p.studentNum === student.studentNum || p.studentName.trim() === student.name.trim())
+          (p.studentNum === student.studentNum || (p.studentName || '').trim() === student.name.trim())
       );
 
       const submittedCurrent = studentPosts.some((p) => p.month === adminStatsMonth);
@@ -886,10 +897,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       />
                       <div>
                         <p className={`font-black ${editAdminOverride === 'force_hidden' ? 'text-yellow-300' : 'text-black'}`}>
-                          🙈 비공개 보관 (잠금 대기)
+                          🙈 강제 비공개 (잠금 대기)
                         </p>
                         <p className={`text-[11px] font-medium mt-0.5 leading-snug ${editAdminOverride === 'force_hidden' ? 'text-slate-200' : 'text-slate-700'}`}>
-                          학생 화면에서 미션 내용을 공개하지 않고 비밀 보관 상태(오픈 예정)로 유지합니다.
+                          학생 화면에서 미션과 기존 인증글을 모두 숨기고 새로운 등록을 차단합니다.
                         </p>
                       </div>
                     </label>
@@ -897,6 +908,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
+              <div className="bg-slate-50 p-3.5 rounded-2xl border-2 border-black space-y-2">
+                <p className="text-xs font-black">학생용 참여자 정보 공개</p>
+                <label className="flex items-center gap-2 text-xs font-bold">
+                  <input type="radio" name="studentIdentity" checked={!editShowIdentity} onChange={() => setEditShowIdentity(false)} />
+                  비공개 — 학년·반만 표시
+                </label>
+                <label className="flex items-center gap-2 text-xs font-bold">
+                  <input type="radio" name="studentIdentity" checked={editShowIdentity} onChange={() => setEditShowIdentity(true)} />
+                  공개 — 학년·반·번호·이름 표시
+                </label>
+                <p className="text-[11px] text-slate-600">관리자는 항상 원본 정보를 확인합니다. 사진 및 본문에 직접 적힌 개인정보는 자동으로 가려지지 않습니다.</p>
+              </div>
               {/* Title & Subtitle */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
@@ -1043,7 +1066,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {/* Submit Buttons */}
               <div className="pt-3 border-t-2 border-black flex items-center justify-end gap-3">
                 <button
-                  type="submit"
+                  type="submit" disabled={savingChallenge}
                   className="px-6 py-2.5 rounded-xl bg-[#4ADE80] hover:bg-[#3ecf73] text-black font-black text-xs sm:text-sm border-2 border-black shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] active:shadow-none translate-y-[-1px] active:translate-y-[1px] transition flex items-center gap-2"
                 >
                   <Save className="w-4 h-4 text-black" />
@@ -1407,22 +1430,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-black text-black uppercase">
-                📋 Google Apps Script (Code.gs) 배포용 전체 코드 복사
+                Google Apps Script 개인정보 보호 모듈 적용 안내
               </span>
               <button
                 onClick={() => {
-                  navigator.clipboard.writeText(GAS_SCRIPT_TEMPLATE);
-                  onToast('success', 'GAS 전체 코드 복사 완료!', 'Google Apps Script 편집기에 붙여넣고 [웹앱으로 배포]하세요.');
+                  navigator.clipboard.writeText('https://github.com/cyj71920-glitch/read_challenge/blob/feature/monthly-challenge-privacy/gas/README.md');
+                  onToast('success', '적용 안내 링크 복사 완료', '기존 Code.gs를 덮어쓰지 말고 안내를 확인하세요.');
                 }}
                 className="px-3 py-1.5 bg-[#FFD100] hover:bg-[#ffe040] text-black font-black text-xs rounded-lg border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] flex items-center gap-1 cursor-pointer transition-all"
               >
                 <Download className="w-3.5 h-3.5" />
-                전체 코드 복사하기
+                안내 링크 복사하기
               </button>
             </div>
 
             <pre className="bg-slate-900 text-emerald-400 p-4 rounded-2xl text-xs font-mono overflow-x-auto border-2 border-black leading-relaxed max-h-96">
-{GAS_SCRIPT_TEMPLATE}
+{'현재 운영 중인 GAS를 이 예전 템플릿으로 덮어쓰지 마세요. GitHub의 gas/README.md에 있는 개인정보 보호 모듈 적용 지침을 확인하세요.'}
             </pre>
           </div>
         </div>
@@ -1769,3 +1792,4 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     </div>
   );
 };
+

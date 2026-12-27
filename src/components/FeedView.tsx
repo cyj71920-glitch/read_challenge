@@ -414,10 +414,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     <div>
                       <div className="flex items-center gap-1.5">
                         <span className="font-black text-sm text-black">
-                          {post.studentName}
+                          {post.studentName || '익명'}
                         </span>
                         <span className="text-[11px] font-black text-black bg-[#4ADE80] px-2 py-0.5 rounded-md border border-black">
-                          {post.grade}학년 {post.classNum}반 {post.studentNum}번
+                          {post.grade}학년 {post.classNum}반 {post.studentNum != null && ` ${post.studentNum}번`}
                         </span>
                       </div>
                       <div className="flex items-center gap-1 text-[11px] font-bold text-slate-500 mt-0.5">
@@ -455,7 +455,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           setConfirmModalState({
                             isOpen: true,
                             title: '게시글 삭제 확인 (관리자)',
-                            message: `${post.grade}학년 ${post.classNum}반 ${post.studentName} 학생의 '${post.bookTitle}' 인증글을 삭제하시겠습니까?`,
+                            message: `${post.grade}학년 ${post.classNum}반 ${post.studentName || '익명'} 학생의 '${post.bookTitle}' 인증글을 삭제하시겠습니까?`,
                             subMessage: '삭제 후에는 해당 글과 작성된 댓글이 모두 삭제되며 복구할 수 없습니다.',
                             confirmLabel: '게시글 삭제',
                             isDestructive: true,
@@ -477,7 +477,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <div className={`relative grid ${post.referenceImageUrl ? 'grid-cols-2' : 'grid-cols-1'} border-b-2 border-black bg-black`}>
                   <div
                     className="relative aspect-4/3 bg-black overflow-hidden cursor-pointer"
-                    onClick={() => onSelectImageZoom(post.imageUrl, `${post.studentName} - ${post.bookTitle} 인증샷`)}
+                    onClick={() => onSelectImageZoom(post.imageUrl, `${post.studentName || '익명'} - ${post.bookTitle} 인증샷`)}
                   >
                     <img
                       src={post.imageUrl}
@@ -493,7 +493,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   {post.referenceImageUrl && (
                     <div
                       className="relative aspect-4/3 bg-black overflow-hidden cursor-pointer border-l-2 border-black"
-                      onClick={() => onSelectImageZoom(post.referenceImageUrl || '', `${post.studentName} - ${post.bookTitle} ${post.month === 12 ? '제시어 인증사진 2' : '원본 표지'}`)}
+                      onClick={() => onSelectImageZoom(post.referenceImageUrl || '', `${post.studentName || '익명'} - ${post.bookTitle} ${post.month === 12 ? '제시어 인증사진 2' : '원본 표지'}`)}
                     >
                       <img
                         src={post.referenceImageUrl}
@@ -885,3 +885,4 @@ export const FeedView: React.FC<FeedViewProps> = ({
     </div>
   );
 };
+

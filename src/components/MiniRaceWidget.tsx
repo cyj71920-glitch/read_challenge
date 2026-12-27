@@ -7,6 +7,7 @@ import confetti from 'canvas-confetti';
 interface MiniRaceWidgetProps {
   posts: Post[];
   roster: StudentRosterItem[];
+  raceCounts?: Record<string, number>;
   currentMonth: number | 'all';
   onExpandFullRace: () => void;
   onOpenSubmitModal: () => void;
@@ -15,6 +16,7 @@ interface MiniRaceWidgetProps {
 export const MiniRaceWidget: React.FC<MiniRaceWidgetProps> = ({
   posts,
   roster,
+  raceCounts,
   currentMonth,
   onExpandFullRace,
   onOpenSubmitModal,
@@ -50,8 +52,8 @@ export const MiniRaceWidget: React.FC<MiniRaceWidgetProps> = ({
     classMap.forEach((val, classKey) => {
       const [g, c] = classKey.split('-').map(Number);
       const classPosts = activePosts.filter((p) => p.grade === g && p.classNum === c);
-      const uniqueSubmitters = new Set(classPosts.map((p) => `${p.studentNum}_${p.studentName.trim()}`));
-      val.submitted = uniqueSubmitters.size;
+      const uniqueSubmitters = new Set(classPosts.map((p) => p.participantKey || `${p.studentNum}_${p.studentName || ''}`));
+      val.submitted = currentMonth === 'all' && raceCounts ? (raceCounts[classKey] || 0) : uniqueSubmitters.size;
     });
 
     const list: ClassRaceItem[] = [];
@@ -89,7 +91,7 @@ export const MiniRaceWidget: React.FC<MiniRaceWidgetProps> = ({
     });
 
     return list;
-  }, [posts, roster, currentMonth, selectedGrade]);
+  }, [posts, roster, currentMonth, selectedGrade, raceCounts]);
 
   const topRunner = raceData[0];
 
@@ -328,3 +330,4 @@ export const MiniRaceWidget: React.FC<MiniRaceWidgetProps> = ({
     </aside>
   );
 };
+

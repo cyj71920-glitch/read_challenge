@@ -99,7 +99,7 @@ export const StudentRosterManager: React.FC<StudentRosterManagerProps> = ({
         (p) =>
           p.grade === student.grade &&
           p.classNum === student.classNum &&
-          (p.studentNum === student.studentNum || p.studentName.trim() === student.name.trim())
+          (p.studentNum === student.studentNum || (p.studentName || '').trim() === student.name.trim())
       );
 
       const submittedCurrent = studentPosts.some((p) => p.month === targetMonth);
@@ -1186,3 +1186,4 @@ export const StudentRosterManager: React.FC<StudentRosterManagerProps> = ({
     </div>
   );
 };
+

@@ -23,6 +23,9 @@ const getOrCreateViewerId = (): string => {
   }
 };
 
+type PostsResponse = { authenticated: boolean; posts: Post[]; policyVersion: string; raceCounts: Record<string, number> };
+type SettingsResponse = { authenticated: boolean; challenges: ChallengeMonthInfo[]; policyVersion: string };
+
 export const api = {
   // Posts
   async getPosts(params?: {
@@ -30,26 +33,30 @@ export const api = {
     grade?: number | string;
     classNum?: number | string;
     search?: string;
-  }): Promise<Post[]> {
+    studentView?: boolean;
+  }): Promise<PostsResponse> {
     const query = new URLSearchParams();
     if (params?.month !== undefined && params.month !== 'all') query.set('month', String(params.month));
     if (params?.grade !== undefined && params.grade !== 'all') query.set('grade', String(params.grade));
     if (params?.classNum !== undefined && params.classNum !== 'all') query.set('classNum', String(params.classNum));
     if (params?.search) query.set('search', params.search);
+    if (params?.studentView) query.set('student', '1');
     query.set('viewerId', getOrCreateViewerId());
 
     const res = await fetch(`/api/posts?${query.toString()}`);
     if (!res.ok) throw new Error('게시글을 불러오는데 실패했습니다.');
     const data = await res.json();
-    return Array.isArray(data) ? data : data.posts || [];
+    if (!data.policyVersion || !Array.isArray(data.posts)) throw new Error('개인정보 보호 설정 확인 실패');
+    return data;
   },
-async getNewPosts(after: string, month?: number): Promise<Post[]> {
+async getNewPosts(after: string, month?: number, studentView = false): Promise<PostsResponse> {
   const query = new URLSearchParams();
 
   query.set('after', after);
   if (month !== undefined) {
     query.set('month', String(month));
   }
+  if (studentView) query.set('student', '1');
   query.set('viewerId', getOrCreateViewerId());
 
   const res = await fetch(`/api/posts?${query.toString()}`, {
@@ -62,9 +69,8 @@ async getNewPosts(after: string, month?: number): Promise<Post[]> {
 
   const data = await res.json();
 
-  return Array.isArray(data)
-    ? data
-    : data.posts || [];
+  if (!data.policyVersion || !Array.isArray(data.posts)) throw new Error('개인정보 보호 설정 확인 실패');
+  return data;
 },
 
   async getPostEditHistory(id: string): Promise<PostEditHistoryItem[]> {
@@ -206,7 +212,7 @@ async getNewPosts(after: string, month?: number): Promise<Post[]> {
       );
     }
 
-    return json.post || newPost;
+    return json.post || { id: newPost.id, month: newPost.month } as Post;
   },
 
   async verifyPostPassword(id: string, password: string): Promise<{ success: boolean; matched: boolean; message?: string }> {
@@ -375,30 +381,11 @@ async getNewPosts(after: string, month?: number): Promise<Post[]> {
     return data.comments;
   },
 
-async getRoster(): Promise<StudentRosterItem[]> {
-  try {
-    const res = await fetch('/api/roster');
-
-    if (res.ok) {
-      const json = await res.json();
-      return Array.isArray(json) ? json : json.roster || [];
-    }
-  } catch (error) {
-    console.warn('학생 명부 불러오기 실패:', error);
-  }
-
-  // 서버 연결이 안 될 경우 기존 브라우저 저장 데이터 사용
-  try {
-    const local = localStorage.getItem('reading_challenge_roster');
-
-    if (local) {
-      return JSON.parse(local);
-    }
-  } catch (error) {
-    console.warn('로컬 학생 명부 불러오기 실패:', error);
-  }
-
-  return [];
+async getRoster(studentView = false): Promise<StudentRosterItem[]> {
+  const res = await fetch('/api/roster' + (studentView ? '?student=1' : ''), { cache: 'no-store' });
+  if (!res.ok) throw new Error('학생 명부 불러오기 실패');
+  const json = await res.json();
+  return json.roster || [];
 },
 
 async saveRoster(students: StudentRosterItem[]): Promise<StudentRosterItem[]> {
@@ -416,16 +403,6 @@ async saveRoster(students: StudentRosterItem[]): Promise<StudentRosterItem[]> {
     throw new Error(
       data.message || '학생 명부 저장에 실패했습니다.'
     );
-  }
-
-  // 브라우저에도 백업 저장
-  try {
-    localStorage.setItem(
-      'reading_challenge_roster',
-      JSON.stringify(students)
-    );
-  } catch (error) {
-    console.warn('학생 명부 로컬 백업 저장 실패:', error);
   }
 
   return students;
@@ -494,74 +471,31 @@ async saveRoster(students: StudentRosterItem[]): Promise<StudentRosterItem[]> {
         return { success: true, count: json.count || data.posts.length, message: '구글 시트 동기화 완료' };
       }
     } catch {}
-    try {
-      await fetch(data.webAppUrl, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'syncPosts',
-          sheetName: data.sheetName || '독서챌린지_제출기록',
-          posts: data.posts,
-        }),
-      });
-      return { success: true, count: data.posts.length, message: '브라우저 직접 전송 완료' };
-    } catch (err: any) {
-      throw new Error('구글 시트 전송 실패: ' + (err.message || '네트워크 오류'));
-    }
+    throw new Error('서버를 통한 구글 시트 동기화에 실패했습니다.');
   },
 
-  async getChallenges(): Promise<ChallengeMonthInfo[]> {
-    try {
-      const res = await fetch('/api/challenges');
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.challenges) && data.challenges.length > 0) {
-          return data.challenges;
-        }
-      }
-    } catch {}
-    const local = localStorage.getItem('library_challenges');
-    if (local) {
-      try { return JSON.parse(local); } catch {}
-    }
-    return [];
+  async getChallenges(studentView = false): Promise<SettingsResponse> {
+    const res = await fetch('/api/challenges' + (studentView ? '?student=1' : ''), { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok || !Array.isArray(data.challenges) || !data.policyVersion) throw new Error(data.message || '챌린지 설정 확인 실패');
+    return data;
   },
 
-  async saveChallenges(challenges: ChallengeMonthInfo[]): Promise<ChallengeMonthInfo[]> {
-    try {
-      const res = await fetch('/api/challenges', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ challenges }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.challenges)) {
-          localStorage.setItem('library_challenges', JSON.stringify(data.challenges));
-          return data.challenges;
-        }
-      }
-    } catch {}
-    localStorage.setItem('library_challenges', JSON.stringify(challenges));
-    return challenges;
+  async saveChallenges(challenges: ChallengeMonthInfo[]): Promise<SettingsResponse> {
+    const res = await fetch('/api/challenges', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challenges }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success || !Array.isArray(data.challenges)) throw new Error(data.message || '챌린지 저장 실패');
+    return data;
   },
 
-  async resetChallenges(): Promise<ChallengeMonthInfo[]> {
-    try {
-      const res = await fetch('/api/challenges/reset', {
-        method: 'POST',
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.challenges)) {
-          localStorage.setItem('library_challenges', JSON.stringify(data.challenges));
-          return data.challenges;
-        }
-      }
-    } catch {}
-    localStorage.removeItem('library_challenges');
-    return [];
+  async resetChallenges(): Promise<SettingsResponse> {
+    const res = await fetch('/api/challenges/reset', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || !data.success || !Array.isArray(data.challenges)) throw new Error(data.message || '챌린지 초기화 실패');
+    return data;
   },
 
   async sendTeacherEmailAlert(data: {
@@ -581,3 +515,4 @@ async saveRoster(students: StudentRosterItem[]): Promise<StudentRosterItem[]> {
     return { success: true };
   },
 };
+

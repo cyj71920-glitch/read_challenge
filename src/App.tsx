@@ -10,7 +10,8 @@ import { ChallengeSubmissionModal } from './components/ChallengeSubmissionModal'
 import { EditPostModal } from './components/EditPostModal';
 import { Post, StudentRosterItem, ToastMessage, ChallengeMonthInfo } from './types';
 import { api } from './services/api';
-import { INITIAL_POSTS, SAMPLE_ROSTER, INITIAL_STUDENTS_ROSTER, CHALLENGE_MONTHS } from './data/challenges';
+import { getChallengeMonthStatus } from './utils/challengeDate';
+import { INITIAL_STUDENTS_ROSTER, CHALLENGE_MONTHS } from './data/challenges';
 import {
   BookOpen,
   Camera,
@@ -29,6 +30,8 @@ export default function App() {
       ? calendarMonth
       : (availableMonths[0] ?? 9);
   });
+  const currentMonthRef = useRef(currentMonth);
+  currentMonthRef.current = currentMonth;
   const [previewAllMonths, setPreviewAllMonths] = useState<boolean>(false);
 
   // Admin Authentication State
@@ -50,36 +53,36 @@ export default function App() {
     void restoreAdminSession();
   }, []);
   // Dynamic Challenge State
-  const [challenges, setChallenges] = useState<ChallengeMonthInfo[]>(() => {
+  const lockedDefaults = () => CHALLENGE_MONTHS.map(c => ({
+    ...c, adminOverride: 'force_hidden' as const, showStudentIdentity: false,
+    title: `${c.month}월 챌린지`, subtitle: '', theme: '', badge: '', missionDescription: '', tips: [], sampleImage: '', missionKeywords: undefined,
+  }));
+  const [challenges, setChallenges] = useState<ChallengeMonthInfo[]>(lockedDefaults);
+  const [raceCounts, setRaceCounts] = useState<Record<string, number>>({});
+  const policyVersionRef = useRef('');
+  const generationRef = useRef(0);
+  const logoutPendingRef = useRef(false);
+  useEffect(() => {
     try {
-      const saved = localStorage.getItem('library_challenges');
-      if (saved) {
-        return JSON.parse(saved);
-      }
-    } catch (e) {
-      console.warn('Failed to parse saved challenges', e);
-    }
-    return CHALLENGE_MONTHS;
-  });
+      localStorage.removeItem('library_challenges');
+      localStorage.removeItem('reading_challenge_roster');
+    } catch {}
+  }, []);
 
   const handleUpdateChallenges = async (updated: ChallengeMonthInfo[]) => {
-    setChallenges(updated);
-    try {
-      localStorage.setItem('library_challenges', JSON.stringify(updated));
-      await api.saveChallenges(updated);
-    } catch (e) {
-      console.error('Failed to save challenges to storage/api', e);
-    }
+    const saved = await api.saveChallenges(updated);
+    setChallenges(saved.challenges);
+    invalidatePosts();
+    policyVersionRef.current = saved.policyVersion;
+    await loadPostsForMonth(currentMonth, true);
   };
 
   const handleResetChallenges = async () => {
-    setChallenges(CHALLENGE_MONTHS);
-    try {
-      localStorage.setItem('library_challenges', JSON.stringify(CHALLENGE_MONTHS));
-      await api.resetChallenges();
-    } catch (e) {
-      console.error(e);
-    }
+    const saved = await api.resetChallenges();
+    setChallenges(saved.challenges);
+    invalidatePosts();
+    policyVersionRef.current = saved.policyVersion;
+    await loadPostsForMonth(currentMonth, true);
   };
 
   const handleUpdateRoster = async (newRoster: StudentRosterItem[]) => {
@@ -125,9 +128,17 @@ const handleChangeAdminPassword = async (
   };
 
   const handleAdminLogout = async () => {
+    logoutPendingRef.current = true;
+    invalidatePosts();
+    policyVersionRef.current = '';
+    setRoster([]);
+    setChallenges(lockedDefaults());
+    setPreviewAllMonths(false);
+    setActiveView('feed');
     try {
       await api.logoutAdmin();
     } finally {
+      logoutPendingRef.current = false;
       setIsAdminAuthenticated(false);
       setActiveView('feed');
       addToast('info', '로그아웃 완료', '관리자 모드에서 로그아웃되었습니다.');
@@ -166,7 +177,8 @@ const handleChangeAdminPassword = async (
   };
 
   const handlePostUpdated = (updatedPost: Post) => {
-    setPosts((prev) => prev.map((p) => (p.id === updatedPost.id ? updatedPost : p)));
+    // A mutation response might have started under a previous privacy policy.
+    void loadPostsForMonth(currentMonthRef.current, true);
   };
 
   // Toast Notifications
@@ -190,6 +202,21 @@ const handleChangeAdminPassword = async (
   const latestPostTimeByMonthRef = useRef<Map<number, string>>(new Map());
   const isInitialLoadDoneRef = useRef<boolean>(false);
   const pollingInFlightRef = useRef<boolean>(false);
+
+  const invalidatePosts = () => {
+    generationRef.current++;
+    loadedMonthsRef.current.clear();
+    loadingMonthsRef.current.clear();
+    latestPostTimeByMonthRef.current.clear();
+    knownPostIdsRef.current.clear();
+    setPosts([]);
+    setRaceCounts({});
+    setEditingPost(null);
+    setIsEditModalOpen(false);
+    setIsSubmitModalOpen(false);
+    setZoomImage(null);
+    setToasts([]);
+  };
 
   const mergePosts = (incoming: Post[], replaceMonth?: number | 'all') => {
     setPosts((prev) => {
@@ -231,14 +258,34 @@ const handleChangeAdminPassword = async (
       return;
     }
 
+    const generation = generationRef.current;
     loadingMonthsRef.current.add(targetMonth);
 
     try {
-      const fetchedPosts =
+      const result =
         targetMonth === 'all'
-          ? await api.getPosts()
-          : await api.getPosts({ month: targetMonth });
+          ? await api.getPosts({ studentView: !isAdminAuthenticated })
+          : await api.getPosts({ month: targetMonth, studentView: !isAdminAuthenticated });
 
+      if (generation !== generationRef.current) return;
+      if (isAdminAuthenticated && !result.authenticated) {
+        invalidatePosts(); setRoster([]); setChallenges(lockedDefaults()); setActiveView('feed'); setIsAdminAuthenticated(false); return;
+      }
+      if (policyVersionRef.current && result.policyVersion !== policyVersionRef.current) {
+        // Settings changed while another month was cached. Purge before reloading.
+        invalidatePosts();
+        setChallenges(lockedDefaults());
+        const refreshGeneration = generationRef.current;
+        const fresh = await api.getChallenges(!isAdminAuthenticated);
+        if (refreshGeneration !== generationRef.current) return;
+        setChallenges(fresh.challenges);
+        policyVersionRef.current = fresh.policyVersion;
+        if (fresh.policyVersion !== result.policyVersion) { void loadData(); return; }
+      } else {
+        policyVersionRef.current = result.policyVersion;
+      }
+      const fetchedPosts = result.posts;
+      if (targetMonth === 'all') setRaceCounts(result.raceCounts || {});
       mergePosts(fetchedPosts, targetMonth);
       loadedMonthsRef.current.add(targetMonth);
 
@@ -256,34 +303,31 @@ const handleChangeAdminPassword = async (
         latestPostTimeByMonthRef.current.set(targetMonth, newestTime);
       }
     } finally {
-      loadingMonthsRef.current.delete(targetMonth);
+      if (generation === generationRef.current) loadingMonthsRef.current.delete(targetMonth);
     }
   };
 
   const loadData = async () => {
     setIsLoading(true);
+    const generation = generationRef.current;
     try {
-      const [fetchedRoster, fetchedChallenges] = await Promise.all([
-        api.getRoster(),
-        api.getChallenges(),
-      ]);
-
-      setRoster(fetchedRoster);
-      if (fetchedChallenges && fetchedChallenges.length > 0) {
-        setChallenges(fetchedChallenges);
+      const [fetchedRoster, fetchedSettings] = await Promise.all([api.getRoster(!isAdminAuthenticated), api.getChallenges(!isAdminAuthenticated)]);
+      if (generation !== generationRef.current) return;
+      if (isAdminAuthenticated && !fetchedSettings.authenticated) {
+        invalidatePosts(); setRoster([]); setChallenges(lockedDefaults()); setActiveView('feed'); setIsAdminAuthenticated(false); return;
       }
-
-      await loadPostsForMonth(currentMonth, true);
+      if (policyVersionRef.current && policyVersionRef.current !== fetchedSettings.policyVersion) invalidatePosts();
+      setRoster(fetchedRoster);
+      setChallenges(fetchedSettings.challenges);
+      policyVersionRef.current = fetchedSettings.policyVersion;
+      await loadPostsForMonth(currentMonthRef.current, true);
     } catch (err) {
-      console.warn('데이터 불러오기 실패:', err);
-      setRoster(SAMPLE_ROSTER);
-
-      const fallbackPosts =
-        currentMonth === 'all'
-          ? INITIAL_POSTS
-          : INITIAL_POSTS.filter((p) => p.month === currentMonth);
-
-      mergePosts(fallbackPosts, currentMonth);
+      if (generation !== generationRef.current) return;
+      invalidatePosts();
+      policyVersionRef.current = '';
+      setRoster([]);
+      setChallenges(lockedDefaults());
+      addToast('error', '데이터를 불러오지 못했습니다.', '연결을 확인하고 다시 시도해주세요.');
     } finally {
       setIsLoading(false);
       isInitialLoadDoneRef.current = true;
@@ -291,13 +335,18 @@ const handleChangeAdminPassword = async (
   };
 
   useEffect(() => {
-    loadData();
-  }, []);
+    invalidatePosts();
+    policyVersionRef.current = '';
+    setRoster([]);
+    setChallenges(lockedDefaults());
+    void loadData();
+  }, [isAdminAuthenticated]);
 
   // 사용자가 다른 월을 선택하면 그 달을 즉시 불러온다.
   // 초기 로딩 도중 월을 바꿔도 놓치지 않도록 최초 완료 여부와 무관하게 실행한다.
   useEffect(() => {
     const loadSelectedMonth = async () => {
+      if (!policyVersionRef.current) return;
       try {
         setIsLoading(true);
         await loadPostsForMonth(currentMonth);
@@ -314,24 +363,63 @@ const handleChangeAdminPassword = async (
   // 현재 보고 있는 달의 새 글만 5초마다 확인한다.
   useEffect(() => {
     const intervalId = setInterval(async () => {
+      if (logoutPendingRef.current) return;
+      if (!document.hidden && !policyVersionRef.current && isInitialLoadDoneRef.current && !pollingInFlightRef.current) {
+        pollingInFlightRef.current = true;
+        try { await loadData(); } finally { pollingInFlightRef.current = false; }
+        return;
+      }
       if (
         document.hidden ||
         !isInitialLoadDoneRef.current ||
         pollingInFlightRef.current ||
-        typeof currentMonth !== 'number'
+        !policyVersionRef.current
       ) {
         return;
       }
 
+      const generation = generationRef.current;
+      if (currentMonth === 'all') {
+        pollingInFlightRef.current = true;
+        try {
+          const settings = await api.getChallenges(!isAdminAuthenticated);
+          if (generation === generationRef.current && isAdminAuthenticated && !settings.authenticated) {
+            invalidatePosts(); setRoster([]); setChallenges(lockedDefaults()); setActiveView('feed'); setIsAdminAuthenticated(false); return;
+          }
+          if (generation === generationRef.current && settings.policyVersion !== policyVersionRef.current) {
+            invalidatePosts(); setChallenges(settings.challenges); policyVersionRef.current = settings.policyVersion;
+            await loadPostsForMonth('all', true);
+          }
+        } catch { if (generation === generationRef.current) { invalidatePosts(); setChallenges(lockedDefaults()); } }
+        finally { pollingInFlightRef.current = false; }
+        return;
+      }
       const latestTime = latestPostTimeByMonthRef.current.get(currentMonth);
       if (!latestTime) {
+        void loadData();
         return;
       }
 
       pollingInFlightRef.current = true;
 
       try {
-        const newPosts = await api.getNewPosts(latestTime, currentMonth);
+        const result = await api.getNewPosts(latestTime, currentMonth, !isAdminAuthenticated);
+        if (generation !== generationRef.current) return;
+        if (isAdminAuthenticated && !result.authenticated) {
+          invalidatePosts(); setRoster([]); setChallenges(lockedDefaults()); setActiveView('feed'); setIsAdminAuthenticated(false); return;
+        }
+        if (result.policyVersion !== policyVersionRef.current) {
+          invalidatePosts();
+          setChallenges(lockedDefaults());
+          const refreshGeneration = generationRef.current;
+          const settings = await api.getChallenges(!isAdminAuthenticated);
+          if (refreshGeneration !== generationRef.current) return;
+          setChallenges(settings.challenges);
+          policyVersionRef.current = settings.policyVersion;
+          await loadPostsForMonth(currentMonthRef.current, true);
+          return;
+        }
+        const newPosts = result.posts;
 
         if (!Array.isArray(newPosts) || newPosts.length === 0) {
           return;
@@ -360,19 +448,20 @@ const handleChangeAdminPassword = async (
         addToast(
           'info',
           '✨ 실시간 새 인증글 도착',
-          `${newestOne.grade}학년 ${newestOne.classNum}반 ${newestOne.studentName} 학생의 '${newestOne.bookTitle}' 인증이 도착했습니다!`
+          `${newestOne.grade}학년 ${newestOne.classNum}반 ${newestOne.studentName || '익명'} 학생의 '${newestOne.bookTitle}' 인증이 도착했습니다!`
         );
       } catch (err) {
+        if (generation === generationRef.current) { invalidatePosts(); setChallenges(lockedDefaults()); void loadData(); }
         console.warn('실시간 게시글 확인 실패:', err);
       } finally {
         pollingInFlightRef.current = false;
       }
-    }, 5000);
+    }, currentMonth === 'all' ? 15000 : 5000);
 
     return () => {
       clearInterval(intervalId);
     };
-  }, [currentMonth]);
+  }, [currentMonth, isAdminAuthenticated]);
 
   const handleLikePost = async (postId: string) => {
     try {
@@ -409,13 +498,7 @@ const handleChangeAdminPassword = async (
         password
       );
 
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === postId
-            ? { ...p, comments }
-            : p
-        )
-      );
+      void loadPostsForMonth(currentMonthRef.current, true);
 
       addToast(
         'success',
@@ -449,13 +532,7 @@ const handleChangeAdminPassword = async (
         password
       );
 
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === postId
-            ? { ...p, comments }
-            : p
-        )
-      );
+      void loadPostsForMonth(currentMonthRef.current, true);
 
       addToast('success', '댓글 수정 완료', '댓글이 수정되었습니다.');
       return true;
@@ -475,6 +552,7 @@ const handleChangeAdminPassword = async (
       await api.deletePost(postId, undefined, isAdminAuthenticated);
       setPosts((prev) => prev.filter((p) => p.id !== postId));
       knownPostIdsRef.current.delete(postId);
+      if (currentMonthRef.current === 'all') void loadPostsForMonth('all', true);
       addToast('info', '삭제 완료', '게시글이 안전하게 삭제되었습니다.');
     } catch (err: any) {
       console.error('게시글 삭제 실패:', err);
@@ -500,13 +578,7 @@ const handleChangeAdminPassword = async (
         isAdmin
       );
 
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === postId
-            ? { ...p, comments }
-            : p
-        )
-      );
+      void loadPostsForMonth(currentMonthRef.current, true);
 
       addToast('info', '댓글 삭제 완료', '댓글이 삭제되었습니다.');
       return true;
@@ -528,7 +600,7 @@ const handleChangeAdminPassword = async (
     if (selectedClass !== 'all' && String(p.classNum) !== selectedClass) return false;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      const matchStudent = p.studentName.toLowerCase().includes(q);
+      const matchStudent = (p.studentName || '').toLowerCase().includes(q);
       const matchBook = p.bookTitle.toLowerCase().includes(q);
       const matchContent = p.content.toLowerCase().includes(q);
       if (!matchStudent && !matchBook && !matchContent) return false;
@@ -541,6 +613,15 @@ const handleChangeAdminPassword = async (
       ? currentMonth
       : new Date().getMonth() + 1;
 
+  const openSubmission = () => {
+    const selected = challenges.find(c => c.month === activeSubmissionMonth);
+    if (!selected || !getChallengeMonthStatus(selected).canSubmit) {
+      addToast('info', '참여할 수 없는 챌린지입니다.', '공개 및 접수 기간을 확인해주세요.');
+      return;
+    }
+    setIsSubmitModalOpen(true);
+  };
+
   return (
     <div className="min-h-screen bg-[#FFFBEB] text-[#1E293B] flex flex-col font-sans selection:bg-[#FFD100] selection:text-black">
       <Navbar
@@ -551,7 +632,7 @@ const handleChangeAdminPassword = async (
         }}
         activeView={activeView}
         onSelectView={handleSelectView}
-        onOpenSubmitModal={() => setIsSubmitModalOpen(true)}
+        onOpenSubmitModal={openSubmission}
         totalSubmissions={posts.filter((p) => !p.isDeleted).length}
         challenges={challenges}
         previewAllMonths={previewAllMonths}
@@ -562,7 +643,7 @@ const handleChangeAdminPassword = async (
         {activeView === 'race' && (
           <ChallengeBanner
             currentMonth={currentMonth}
-            onOpenSubmitModal={() => setIsSubmitModalOpen(true)}
+            onOpenSubmitModal={openSubmission}
             postCount={monthFilteredPosts.length}
             challenges={challenges}
             previewAllMonths={previewAllMonths}
@@ -586,17 +667,18 @@ const handleChangeAdminPassword = async (
               <div className="lg:col-span-4 xl:col-span-4 w-full flex flex-col">
                 <MiniRaceWidget
                   posts={posts}
+                  raceCounts={raceCounts}
                   roster={roster}
                   currentMonth={currentMonth}
                   onExpandFullRace={() => setActiveView('race')}
-                  onOpenSubmitModal={() => setIsSubmitModalOpen(true)}
+                  onOpenSubmitModal={openSubmission}
                 />
               </div>
 
               <div className="lg:col-span-8 xl:col-span-8 w-full flex flex-col">
                 <ChallengeBanner
                   currentMonth={currentMonth}
-                  onOpenSubmitModal={() => setIsSubmitModalOpen(true)}
+                  onOpenSubmitModal={openSubmission}
                   postCount={monthFilteredPosts.length}
                   challenges={challenges}
                   previewAllMonths={previewAllMonths}
@@ -630,7 +712,7 @@ const handleChangeAdminPassword = async (
                 isAdmin={isAdminAuthenticated}
                 onDeletePost={handleDeletePost}
                 onDeleteComment={handleDeleteComment}
-                onOpenSubmitModal={() => setIsSubmitModalOpen(true)}
+                onOpenSubmitModal={openSubmission}
                 onOpenEditModal={handleOpenEditModal}
                 onSelectImageZoom={(url, title) => setZoomImage({ url, title })}
               />
@@ -641,13 +723,14 @@ const handleChangeAdminPassword = async (
         {activeView === 'race' && (
           <ClassRaceTrack
             posts={posts}
+            raceCounts={raceCounts}
             roster={roster}
             currentMonth={currentMonth}
-            onOpenSubmitModal={() => setIsSubmitModalOpen(true)}
+            onOpenSubmitModal={openSubmission}
           />
         )}
 
-        {activeView === 'admin' && (
+        {activeView === 'admin' && isAdminAuthenticated && policyVersionRef.current && (
   <div className="space-y-4">
     
 
@@ -679,7 +762,7 @@ const handleChangeAdminPassword = async (
       <div className="fixed bottom-6 right-6 z-40">
         <button
           id="floating-btn-submit-post"
-          onClick={() => setIsSubmitModalOpen(true)}
+          onClick={openSubmission}
           className="flex items-center gap-2 bg-[#4ADE80] hover:bg-[#3ecf73] text-black px-5 py-3 sm:px-6 sm:py-3.5 rounded-full text-sm sm:text-base font-black border-4 border-black shadow-[6px_6px_0px_0px_rgba(0,0,0,1)] hover:shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] active:shadow-none translate-y-[-2px] active:translate-y-[2px] transition-all cursor-pointer"
         >
           <Camera className="w-5 h-5" />
@@ -748,29 +831,7 @@ const handleChangeAdminPassword = async (
       <ChallengeSubmissionModal
         isOpen={isSubmitModalOpen}
         onClose={() => setIsSubmitModalOpen(false)}
-        onSubmitSuccess={(newPost) => {
-  setPosts((prevPosts) => {
-    const alreadyExists = prevPosts.some(
-      (p) => p.id === newPost.id
-    );
-
-    if (alreadyExists) {
-      return prevPosts;
-    }
-
-    return [newPost, ...prevPosts];
-  });
-
-  knownPostIdsRef.current.add(newPost.id);
-
-  if (typeof newPost.month === 'number') {
-    latestPostTimeByMonthRef.current.set(
-      newPost.month,
-      newPost.createdAt
-    );
-    loadedMonthsRef.current.add(newPost.month);
-  }
-}}
+        onSubmitSuccess={() => { void loadPostsForMonth(currentMonthRef.current, true); }}
         targetMonth={activeSubmissionMonth}
         challenges={challenges}
         onErrorToast={(title, msg) => addToast('error', title, msg)}
@@ -852,3 +913,4 @@ const handleChangeAdminPassword = async (
     </div>
   );
 }
+

@@ -86,7 +86,7 @@ export const ChallengeSubmissionModal: React.FC<ChallengeSubmissionModalProps> =
     }
   }, [isOpen, activeMonth]);
 
-  if (!isOpen) return null;
+  if (!isOpen || !statusInfo.canSubmit) return null;
 
   // Handle Image Upload & Compression
   const compressImageFile = (
@@ -673,3 +673,4 @@ onClose();
     </div>
   );
 };
+

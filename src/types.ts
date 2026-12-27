@@ -21,6 +21,7 @@ export interface ChallengeMonthInfo {
   missionKeywords?: string[]; // For 12월 보물찾기
   isOpen?: boolean; // 레거시 호환용
   unlockDate?: string; // 예: "9월 1일", "10월 1일"
+  showStudentIdentity?: boolean; // false by default; only authenticated admins see originals
   adminOverride?: AdminOverrideType; // 관리자 모드 수동 제어 ('auto' | 'force_open' | 'force_closed' | 'force_hidden')
 }
 
@@ -47,8 +48,10 @@ export interface Post {
   id: string;
   grade: number; // 학년 (1~3)
   classNum: number; // 반 (1~4)
-  studentNum: number; // 번호 (1~50)
-  studentName: string; // 이름
+  studentNum?: number; // 번호 (1~50); omitted in private student responses
+  studentName?: string; // 이름; omitted in private student responses
+  identityHidden?: boolean;
+  participantKey?: string;
   bookTitle: string; // 도서명
   bookAuthor?: string; // 저자
   content: string; // 내용 및 소감
@@ -131,3 +134,4 @@ export interface ToastMessage {
   title: string;
   message?: string;
 }
+

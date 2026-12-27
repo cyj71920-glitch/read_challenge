@@ -1,4 +1,4 @@
-import { ChallengeMonthInfo, ChallengeStatusType, AdminOverrideType } from '../types';
+import type { ChallengeMonthInfo, ChallengeStatusType, AdminOverrideType } from '../types.ts';
 
 export interface ChallengeStatusDetails {
   status: ChallengeStatusType; // 'active' | 'closed' | 'upcoming'
@@ -18,7 +18,7 @@ export interface ChallengeStatusDetails {
  * Returns the last day of a given month in a year (e.g., 30 for Sep, 31 for Oct)
  */
 export function getLastDayOfMonth(year: number, month: number): number {
-  return new Date(year, month, 0).getDate();
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
 /**
@@ -35,9 +35,10 @@ export function getChallengeMonthStatus(
   challenge: ChallengeMonthInfo,
   simulatedDate: Date = new Date()
 ): ChallengeStatusDetails {
-  const currentYear = simulatedDate.getFullYear();
-  const currentMonthNum = simulatedDate.getMonth() + 1; // 1 ~ 12
-  const currentDay = simulatedDate.getDate();
+  const koreaDate = new Date(simulatedDate.getTime() + 9 * 60 * 60 * 1000);
+  const currentYear = koreaDate.getUTCFullYear();
+  const currentMonthNum = koreaDate.getUTCMonth() + 1;
+  const currentDay = koreaDate.getUTCDate();
 
   const targetMonth = challenge.month;
   const lastDay = getLastDayOfMonth(currentYear, targetMonth);
@@ -139,3 +140,4 @@ export function getChallengeMonthStatus(
     };
   }
 }
+

@@ -1,8 +1,11 @@
 import express from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
+import { createHash, createHmac } from 'node:crypto';
+import { getChallengeMonthStatus } from './src/utils/challengeDate.js';
+import { identityVisible, publicChallenge, publicComment, serializePost, visiblePosts } from './src/lib/challengePolicy.js';
 import { Post, StudentRosterItem, GasConfig, ChallengeMonthInfo } from './src/types.js';
-import { postsStore, rosterStore, challengesStore, gasConfigStore } from './src/lib/serverStore.js';
+import { postsStore, rosterStore, gasConfigStore } from './src/lib/serverStore.js';
 import { CHALLENGE_MONTHS } from './src/data/challenges.js';
 
 dotenv.config();
@@ -14,12 +17,72 @@ const getGasUrl = () =>
   process.env.GAS_WEB_APP_URL ||
   '';
 
-const syncPostToGas = async (post: Post): Promise<boolean> => {
+
+// All GAS calls use a server-only shared credential. GET is tunneled through POST
+// so the credential never appears in query strings, browser URLs or Drive links.
+async function gasFetch(url: string, init: RequestInit = {}) {
+  const secret = process.env.GAS_PROXY_SECRET;
+  if (!secret || secret.length < 32) throw new Error('GAS_PROXY_SECRET is not configured');
+  const target = new URL(url);
+  if (target.protocol !== 'https:' || target.hostname !== 'script.google.com' ||
+      !/^\/macros\/s\/[^/]+\/exec$/.test(target.pathname)) throw new Error('Invalid GAS URL');
+  const body = init.method === 'POST'
+    ? JSON.parse(String(init.body || '{}'))
+    : { action: 'rcProxyGet', query: Object.fromEntries(target.searchParams) };
+  target.search = '';
+  return fetch(target.toString(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...body, rcProxySecret: secret }), cache: 'no-store',
+  });
+}
+
+function settingsFromGas(data: any): ChallengeMonthInfo[] {
+  if (data?.rcPolicyVersion !== 1 || !('rcSettings' in data))
+    throw new Error('GAS 개인정보 보호 모듈 연결을 확인해주세요.');
+  if (data.rcSettings === null) return CHALLENGE_MONTHS.map(c => ({ ...c, showStudentIdentity: false }));
+  if (!Array.isArray(data.rcSettings) || data.rcSettings.length !== CHALLENGE_MONTHS.length ||
+      CHALLENGE_MONTHS.some(c => !data.rcSettings.some((v: any) => v?.month === c.month)))
+    throw new Error('GAS 챌린지 설정 오류');
+  return data.rcSettings;
+}
+async function readSettings(): Promise<ChallengeMonthInfo[]> {
+  const data = await (await gasFetch(getGasUrl(), {
+    method: 'POST', body: JSON.stringify({ action: 'rcGetSettings' }),
+  })).json();
+  return settingsFromGas(data);
+}
+function policyVersion(challenges: ChallengeMonthInfo[], admin: boolean) {
+  return createHash('sha256').update(JSON.stringify([admin, challenges, challenges.map(c => getChallengeMonthStatus(c).status)])).digest('hex');
+}
+function keyForPost(p: Post) {
+  return createHmac('sha256', process.env.GAS_PROXY_SECRET!).update(JSON.stringify([p.month, p.grade, p.classNum, p.studentNum])).digest('hex').slice(0, 24);
+}
+function projectPost(p: Post, settings: ChallengeMonthInfo[], admin = false) {
+  return serializePost(p, admin || identityVisible(settings.find(c => c.month === p.month)), keyForPost(p));
+}
+async function readPostContext(id: string) {
+  const data = await (await gasFetch(getGasUrl(), {
+    method: 'POST', body: JSON.stringify({ action: 'rcPostContext', id }),
+  })).json();
+  const settings = settingsFromGas(data);
+  if (!data.postContext) throw new Error('게시글을 찾을 수 없습니다.');
+  return { settings, post: data.postContext as Post };
+}
+async function visiblePostContext(id: string, res: express.Response, admin = false) {
+  const ctx = await readPostContext(id);
+  if (!admin && !visiblePosts([ctx.post], ctx.settings, false).length) {
+    res.status(404).json({ success: false, message: '비공개 게시글입니다.' });
+    return null;
+  }
+  return ctx;
+}
+
+const syncPostToGas = async (post: Post): Promise<ChallengeMonthInfo[] | false> => {
   const gasUrl = getGasUrl();
   if (!gasUrl) return false;
 
   try {
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -54,7 +117,7 @@ const syncPostToGas = async (post: Post): Promise<boolean> => {
     if (data?.success !== true) return false;
 
     post.syncedToGas = true;
-    return true;
+    return settingsFromGas(data);
   } catch (error) {
     console.warn('Google Apps Script sync failed:', error);
     return false;
@@ -85,7 +148,7 @@ const verifyAdminTokenWithGas = async (token: string): Promise<boolean> => {
   if (!gasUrl) return false;
 
   try {
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -155,6 +218,7 @@ const clearAdminCookie = (res: express.Response) => {
   res.setHeader('Set-Cookie', parts.join('; '));
 };
 
+app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -181,7 +245,7 @@ app.post('/api/admin/login', async (req, res) => {
       });
     }
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -242,7 +306,7 @@ app.post('/api/admin/logout', async (req, res) => {
     const gasUrl = getGasUrl();
 
     if (token && gasUrl) {
-      await fetch(gasUrl, {
+      await gasFetch(gasUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -286,7 +350,7 @@ app.post('/api/admin/password', async (req, res) => {
       });
     }
 
-    const verifyResponse = await fetch(gasUrl, {
+    const verifyResponse = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -308,7 +372,7 @@ app.post('/api/admin/password', async (req, res) => {
       });
     }
 
-    const saveResponse = await fetch(gasUrl, {
+    const saveResponse = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -367,12 +431,24 @@ const gasUrl = getGasUrl();
       ? `${gasUrl}?${gasQuery.toString()}`
       : gasUrl;
 
-    const response = await fetch(gasRequestUrl, {
+    const response = await gasFetch(gasRequestUrl, {
       cache: 'no-store',
     });
     const data = await response.json();
 
-    let list = Array.isArray(data.posts) ? data.posts : [];
+    if (data.success !== true || !Array.isArray(data.posts)) throw new Error('GAS 게시글 조회 실패');
+    const settings = settingsFromGas(data);
+    const admin = req.query.student !== '1' && await verifyAdminTokenWithGas(getCookieValue(req, ADMIN_COOKIE_NAME));
+    let list = visiblePosts(Array.isArray(data.posts) ? data.posts : [], settings, admin);
+    // All-month race uses server-computed distinct counts; no cross-month identity linkage.
+    const raceSets = new Map<string, Set<number>>();
+    if (!month || month === 'all') for (const p of list) {
+      const k = `${p.grade}-${p.classNum}`;
+      if (!raceSets.has(k)) raceSets.set(k, new Set());
+      raceSets.get(k)!.add(Number(p.studentNum));
+    }
+    const raceCounts = Object.fromEntries([...raceSets].map(([k, ids]) => [k, ids.size]));
+    list = list.map(p => projectPost(p, settings, admin));
 
     // 실시간 확인용:
     // 특정 시간 이후에 작성된 새 글만 반환
@@ -402,7 +478,7 @@ const gasUrl = getGasUrl();
 
       list = list.filter(
         (p: Post) =>
-          p.studentName.toLowerCase().includes(q) ||
+          (p.studentName || '').toLowerCase().includes(q) ||
           p.bookTitle.toLowerCase().includes(q) ||
           p.content.toLowerCase().includes(q) ||
           (p.bookAuthor && p.bookAuthor.toLowerCase().includes(q))
@@ -450,13 +526,16 @@ res.setHeader('Cache-Control', 'no-store');
 res.json({
   posts: postsWithImageUrls,
   total: postsWithImageUrls.length,
+  authenticated: admin,
+  policyVersion: policyVersion(settings, admin),
+  raceCounts,
 });
   } catch (error: any) {
     console.error('Google Sheets posts load failed:', error);
 
     res.status(500).json({
       success: false,
-      error: error?.message || String(error),
+      error: '게시글을 불러오지 못했습니다.',
       posts: [],
       total: 0,
     });
@@ -483,7 +562,7 @@ app.get('/api/posts/:id/edit-history', async (req, res) => {
       '&adminToken=' +
       encodeURIComponent(adminToken);
 
-    const response = await fetch(targetUrl, {
+    const response = await gasFetch(targetUrl, {
       cache: 'no-store',
     });
 
@@ -541,7 +620,7 @@ app.get('/api/posts/:postId/comments/:commentId/edit-history', async (req, res) 
       '&adminToken=' +
       encodeURIComponent(adminToken);
 
-    const response = await fetch(targetUrl, {
+    const response = await gasFetch(targetUrl, {
       cache: 'no-store',
     });
 
@@ -579,6 +658,8 @@ app.get('/api/posts/:postId/comments/:commentId/edit-history', async (req, res) 
 app.get('/api/posts/:row/image', async (req, res) => {
   try {
     const row = req.params.row;
+    const admin = req.query.student !== '1' && await verifyAdminTokenWithGas(getCookieValue(req, ADMIN_COOKIE_NAME));
+    if (!await visiblePostContext(`gas-row-${row}`, res, admin)) return;
 
     const gasUrl =
       gasConfigStore.webAppUrl ||
@@ -589,7 +670,7 @@ app.get('/api/posts/:row/image', async (req, res) => {
       return res.status(404).send('Image not found');
     }
 
-    const response = await fetch(
+    const response = await gasFetch(
       `${gasUrl}?action=getPostImage&row=${encodeURIComponent(row)}`
     );
 
@@ -616,7 +697,7 @@ app.get('/api/posts/:row/image', async (req, res) => {
       res.setHeader('Content-Type', mimeType);
       res.setHeader(
         'Cache-Control',
-        'public, max-age=86400, s-maxage=86400'
+        'private, no-store'
       );
 
       return res.send(buffer);
@@ -635,37 +716,10 @@ app.post('/api/posts', async (req, res) => {
     const postData = req.body;
     const targetMonth = Number(postData.month) || 9;
 
-    // Monthly submission window enforcement:
-    // Only 1st to last day of that month allowed, unless admin overridden
-    if (!postData.isAdmin) {
-      const challenge = challengesStore.find((c) => c.month === targetMonth);
-      const override = challenge?.adminOverride || 'auto';
-      const now = new Date();
-      const currentMonthNum = now.getMonth() + 1;
-
-      if (override === 'force_closed') {
-        return res.status(400).json({
-          success: false,
-          message: `${targetMonth}월 챌린지는 마감되어 더 이상 글을 올릴 수 없습니다. (조회만 가능)`,
-        });
-      } else if (override === 'force_hidden') {
-        return res.status(400).json({
-          success: false,
-          message: `${targetMonth}월 챌린지는 아직 공개되지 않았습니다.`,
-        });
-      } else if (override === 'auto') {
-        if (targetMonth < currentMonthNum) {
-          return res.status(400).json({
-            success: false,
-            message: `${targetMonth}월 챌린지는 기간이 마감되어 더 이상 글을 올릴 수 없습니다. (기존 인증글 열람만 가능)`,
-          });
-        } else if (targetMonth > currentMonthNum) {
-          return res.status(400).json({
-            success: false,
-            message: `${targetMonth}월 챌린지는 ${targetMonth}월 1일에 자동 공개되며, ${targetMonth}월 1일부터 글을 올릴 수 있습니다.`,
-          });
-        }
-      }
+    const settings = await readSettings();
+    const challenge = settings.find(c => c.month === targetMonth);
+    if (!challenge || !getChallengeMonthStatus(challenge).canSubmit) {
+      return res.status(400).json({ success: false, message: '현재 등록할 수 없는 챌린지입니다.' });
     }
 
     const newPost: Post = {
@@ -701,7 +755,7 @@ app.post('/api/posts', async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      post: newPost,
+      post: visiblePosts([newPost], synced, false).length ? projectPost(newPost, synced) : undefined,
       message: '글이 안전하게 저장되었습니다.',
     });
   } catch (error: any) {
@@ -713,23 +767,25 @@ app.post('/api/posts', async (req, res) => {
 // Student post edit actions are persisted through Google Apps Script.
 app.post('/api/posts/:id/verify-password', async (req, res) => {
   try {
+    const ctx = await visiblePostContext(req.params.id, res);
+    if (!ctx) return;
     const gasUrl = getGasUrl();
     if (!gasUrl) {
       return res.status(500).json({ success: false, matched: false, message: 'Google Apps Script 연결이 설정되지 않았습니다.' });
     }
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action: 'verifyPostPassword',
         id: req.params.id,
-        ...req.body,
+        password: req.body?.password,
       }),
     });
 
     const data = await response.json().catch(() => ({}));
-    return res.status(data?.success ? 200 : 400).json(data);
+    return res.status(data?.success ? 200 : 400).json({ success: data?.success === true, matched: data?.matched === true });
   } catch (error: any) {
     console.error('게시글 확인 실패:', error);
     return res.status(500).json({ success: false, matched: false, message: '게시글 확인 중 오류가 발생했습니다.' });
@@ -738,6 +794,8 @@ app.post('/api/posts/:id/verify-password', async (req, res) => {
 
 app.put('/api/posts/:id', async (req, res) => {
   try {
+    const ctx = await visiblePostContext(req.params.id, res);
+    if (!ctx) return;
     if (req.body?.isAdmin) {
       return res.status(403).json({ success: false, message: '관리자는 게시글 수정 기능을 사용하지 않습니다.' });
     }
@@ -747,13 +805,21 @@ app.put('/api/posts/:id', async (req, res) => {
       return res.status(500).json({ success: false, message: 'Google Apps Script 연결이 설정되지 않았습니다.' });
     }
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action: 'updatePost',
         id: req.params.id,
-        ...req.body,
+        password: req.body?.password,
+        updateData: {
+          grade: ctx.post.grade, classNum: ctx.post.classNum, studentNum: ctx.post.studentNum, studentName: ctx.post.studentName,
+          ...Object.fromEntries(['grade', 'classNum', 'studentNum', 'studentName', 'bookTitle', 'bookAuthor', 'content', 'imageUrl', 'referenceImageUrl', 'newPassword'].filter(k => req.body?.updateData?.[k] !== undefined).map(k => [k, req.body.updateData[k]])),
+          ...(!identityVisible(ctx.settings.find(c => c.month === ctx.post.month)) ? {
+            grade: ctx.post.grade, classNum: ctx.post.classNum,
+            studentNum: ctx.post.studentNum, studentName: ctx.post.studentName,
+          } : {}),
+        },
       }),
     });
 
@@ -766,7 +832,10 @@ app.put('/api/posts/:id', async (req, res) => {
       });
     }
 
-    return res.json(data);
+    const currentSettings = settingsFromGas(data);
+    const updated = { ...data.post, month: ctx.post.month };
+    return res.json({ success: true, post: visiblePosts([updated], currentSettings, false).length
+      ? projectPost(updated, currentSettings) : { id: req.params.id, month: ctx.post.month } });
   } catch (error: any) {
     console.error('게시글 수정 실패:', error);
     return res.status(500).json({ success: false, message: '게시글 수정 중 오류가 발생했습니다.' });
@@ -789,15 +858,17 @@ app.delete('/api/posts/:id', async (req, res) => {
       adminToken = verifiedToken;
     }
 
+    const ctx = await visiblePostContext(req.params.id, res, !!adminToken);
+    if (!ctx) return;
     const action = isAdminDelete ? 'deletePost' : 'deletePostStudent';
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action,
         id: req.params.id,
-        ...req.body,
+        password: req.body?.password,
         adminToken,
       }),
     });
@@ -811,7 +882,7 @@ app.delete('/api/posts/:id', async (req, res) => {
       });
     }
 
-    return res.json(data);
+    return res.json({ success: true });
   } catch (error: any) {
     console.error('게시글 삭제 실패:', error);
     return res.status(500).json({ success: false, message: '게시글 삭제 중 오류가 발생했습니다.' });
@@ -820,6 +891,8 @@ app.delete('/api/posts/:id', async (req, res) => {
 
 app.post('/api/posts/:id/like', async (req, res) => {
   try {
+    const ctx = await visiblePostContext(req.params.id, res);
+    if (!ctx) return;
     const gasUrl = getGasUrl();
 
     if (!gasUrl) {
@@ -829,7 +902,7 @@ app.post('/api/posts/:id/like', async (req, res) => {
       });
     }
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -866,6 +939,8 @@ app.post('/api/posts/:id/like', async (req, res) => {
 
 app.post('/api/posts/:id/comment', async (req, res) => {
   try {
+    const ctx = await visiblePostContext(req.params.id, res);
+    if (!ctx) return;
     const gasUrl = getGasUrl();
 
     if (!gasUrl) {
@@ -875,7 +950,7 @@ app.post('/api/posts/:id/comment', async (req, res) => {
       });
     }
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -900,8 +975,8 @@ app.post('/api/posts/:id/comment', async (req, res) => {
     return res.json({
       success: true,
       id: req.params.id,
-      comment: data.comment,
-      comments: data.comments,
+      comment: data.comment && visiblePosts([ctx.post], settingsFromGas(data), false).length ? publicComment(data.comment, identityVisible(settingsFromGas(data).find(c => c.month === ctx.post.month))) : undefined,
+      comments: visiblePosts([ctx.post], settingsFromGas(data), false).length ? data.comments.map((c: any) => publicComment(c, identityVisible(settingsFromGas(data).find(m => m.month === ctx.post.month)))) : [],
     });
   } catch (error: any) {
     console.error('댓글 저장 실패:', error);
@@ -915,6 +990,8 @@ app.post('/api/posts/:id/comment', async (req, res) => {
 
 app.put('/api/posts/:postId/comments/:commentId', async (req, res) => {
   try {
+    const ctx = await visiblePostContext(req.params.postId, res);
+    if (!ctx) return;
     const gasUrl = getGasUrl();
 
     if (!gasUrl) {
@@ -924,7 +1001,7 @@ app.put('/api/posts/:postId/comments/:commentId', async (req, res) => {
       });
     }
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -947,7 +1024,7 @@ app.put('/api/posts/:postId/comments/:commentId', async (req, res) => {
 
     return res.json({
       success: true,
-      comments: data.comments,
+      comments: visiblePosts([ctx.post], settingsFromGas(data), false).length ? data.comments.map((c: any) => publicComment(c, identityVisible(settingsFromGas(data).find(m => m.month === ctx.post.month)))) : [],
     });
   } catch (error: any) {
     console.error('댓글 수정 실패:', error);
@@ -979,12 +1056,14 @@ app.delete('/api/posts/:postId/comments/:commentId', async (req, res) => {
       adminToken = verifiedToken;
     }
 
+    const ctx = await visiblePostContext(req.params.postId, res, !!adminToken);
+    if (!ctx) return;
     const action =
       isAdminDelete
         ? 'deleteCommentAdmin'
         : 'deleteCommentStudent';
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1007,7 +1086,7 @@ app.delete('/api/posts/:postId/comments/:commentId', async (req, res) => {
 
     return res.json({
       success: true,
-      comments: data.comments,
+      comments: data.comments.map((c: any) => publicComment(c, !!adminToken || identityVisible(settingsFromGas(data).find(m => m.month === ctx.post.month)))),
     });
   } catch (error: any) {
     console.error('댓글 삭제 실패:', error);
@@ -1024,6 +1103,19 @@ app.get('/api/roster', async (req, res) => {
   const { grade, classNum, currentMonth } = req.query;
   const selectedMonth = currentMonth ? Number(currentMonth) : 9;
 
+  const admin = req.query.student !== '1' && await verifyAdminTokenWithGas(getCookieValue(req, ADMIN_COOKIE_NAME));
+  const publicRoster = (rows: StudentRosterItem[]) => {
+    if (admin) return rows;
+    const counts = new Map<string, number>();
+    for (const r of rows) {
+      const key = `${r.grade}-${r.classNum}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return [...counts].sort().flatMap(([key, count]) => {
+      const [grade, classNum] = key.split('-').map(Number);
+      return Array.from({ length: count }, (_, i) => ({ id: `class-${key}-slot-${i}`, grade, classNum }));
+    });
+  };
   try {
 
     // Google Apps Script에서 저장된 학생 명부 불러오기
@@ -1031,7 +1123,7 @@ const gasUrl = getGasUrl();
     let rosterFromGas: StudentRosterItem[] = [];
 
     if (gasUrl) {
-      const response = await fetch(gasUrl + '?action=getRoster');
+      const response = await gasFetch(gasUrl + '?action=getRoster');
 
       if (response.ok) {
         const data = await response.json();
@@ -1054,7 +1146,7 @@ const gasUrl = getGasUrl();
         p.classNum === student.classNum &&
         (
           p.studentNum === student.studentNum ||
-          p.studentName.trim() === student.name.trim()
+          (p.studentName || '').trim() === student.name.trim()
         )
       );
 
@@ -1092,7 +1184,7 @@ const gasUrl = getGasUrl();
     }
 
     res.json({
-      roster: filtered,
+      roster: publicRoster(filtered),
       totalCount: filtered.length,
       submittedCount: filtered.filter(
         s => s.hasSubmittedCurrentMonth
@@ -1113,7 +1205,7 @@ const gasUrl = getGasUrl();
         p.classNum === student.classNum &&
         (
           p.studentNum === student.studentNum ||
-          p.studentName.trim() === student.name.trim()
+          (p.studentName || '').trim() === student.name.trim()
         )
       );
 
@@ -1137,7 +1229,7 @@ const gasUrl = getGasUrl();
     });
 
     res.json({
-      roster: fallbackRoster,
+      roster: publicRoster(fallbackRoster),
       totalCount: fallbackRoster.length,
       submittedCount: fallbackRoster.filter(
         s => s.hasSubmittedCurrentMonth
@@ -1187,7 +1279,7 @@ const gasUrl = getGasUrl();
       });
     }
 
-    const response = await fetch(gasUrl, {
+    const response = await gasFetch(gasUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1256,7 +1348,7 @@ app.post('/api/gas/test-webhook', async (req, res) => {
   }
 
   try {
-    const response = await fetch(targetUrl, {
+    const response = await gasFetch(targetUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1296,7 +1388,7 @@ app.post('/api/gas/sync', async (req, res) => {
   const postsToSend = Array.isArray(posts) && posts.length > 0 ? posts : postsStore.filter((p) => !p.isDeleted);
 
   try {
-    const response = await fetch(targetUrl, {
+    const response = await gasFetch(targetUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1324,30 +1416,39 @@ app.post('/api/gas/sync', async (req, res) => {
 });
 
 // 6. Challenge Configuration Endpoints (Lock/Open/Admin Override)
-app.get('/api/challenges', (req, res) => {
-  res.json({ challenges: challengesStore });
-});
-
-app.put('/api/challenges', async (req, res) => {
-  const adminToken = await requireAdminSession(req, res);
-  if (!adminToken) return;
-
-  const { challenges } = req.body;
-  if (Array.isArray(challenges)) {
-    challengesStore.length = 0;
-    challengesStore.push(...challenges);
+app.get('/api/challenges', async (req, res) => {
+  try {
+    const [settings, admin] = await Promise.all([readSettings(), req.query.student === '1' ? false : verifyAdminTokenWithGas(getCookieValue(req, ADMIN_COOKIE_NAME))]);
+    res.json({ authenticated: admin, challenges: admin ? settings : settings.map(publicChallenge), policyVersion: policyVersion(settings, admin) });
+  } catch {
+    res.status(503).json({ success: false, message: '챌린지 설정을 확인할 수 없습니다.' });
   }
-  res.json({ success: true, challenges: challengesStore });
 });
 
-app.post('/api/challenges/reset', async (req, res) => {
+async function persistChallenges(req: express.Request, res: express.Response, reset = false) {
   const adminToken = await requireAdminSession(req, res);
   if (!adminToken) return;
-
-  challengesStore.length = 0;
-  challengesStore.push(...CHALLENGE_MONTHS);
-  res.json({ success: true, challenges: challengesStore });
-});
+  const challenges = reset ? CHALLENGE_MONTHS.map(c => ({ ...c, showStudentIdentity: false })) : req.body?.challenges;
+  if (!Array.isArray(challenges) || challenges.length !== CHALLENGE_MONTHS.length ||
+      CHALLENGE_MONTHS.some(c => challenges.filter(v => v?.month === c.month).length !== 1) ||
+      challenges.some(c => !['auto', 'force_open', 'force_closed', 'force_hidden'].includes(c.adminOverride || 'auto') ||
+        typeof c.title !== 'string' || typeof c.missionDescription !== 'string' || !Array.isArray(c.tips) ||
+        (c.showStudentIdentity !== undefined && typeof c.showStudentIdentity !== 'boolean'))) {
+    return res.status(400).json({ success: false, message: '챌린지 설정 형식이 올바르지 않습니다.' });
+  }
+  try {
+    const data = await (await gasFetch(getGasUrl(), {
+      method: 'POST', body: JSON.stringify({ action: 'rcSaveSettings', adminToken, challenges }),
+    })).json();
+    if (data.success !== true) throw new Error('저장 실패');
+    const saved = settingsFromGas(data);
+    return res.json({ success: true, authenticated: true, challenges: saved, policyVersion: policyVersion(saved, true) });
+  } catch {
+    return res.status(503).json({ success: false, message: 'GAS에 설정을 영구 저장하지 못했습니다.' });
+  }
+}
+app.put('/api/challenges', (req, res) => persistChallenges(req, res));
+app.post('/api/challenges/reset', (req, res) => persistChallenges(req, res, true));
 
 // ---------------- VITE MIDDLEWARE & SERVER STARTUP ----------------
 
