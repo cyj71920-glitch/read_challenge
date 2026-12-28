@@ -468,7 +468,7 @@ async saveRoster(students: StudentRosterItem[]): Promise<StudentRosterItem[]> {
       });
       if (res.ok) {
         const json = await res.json();
-        return { success: true, count: json.count || data.posts.length, message: '구글 시트 동기화 완료' };
+        return { success: true, count: json.count ?? data.posts.length, message: '구글 시트 동기화 완료' };
       }
     } catch {}
     throw new Error('서버를 통한 구글 시트 동기화에 실패했습니다.');

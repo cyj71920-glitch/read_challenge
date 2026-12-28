@@ -13,8 +13,9 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const getGasUrl = () =>
-  gasConfigStore.webAppUrl ||
   process.env.GAS_WEB_APP_URL ||
+  process.env.GAS_WEBAPP_URL ||
+  gasConfigStore.webAppUrl ||
   '';
 
 
@@ -26,6 +27,11 @@ async function gasFetch(url: string, init: RequestInit = {}) {
   const target = new URL(url);
   if (target.protocol !== 'https:' || target.hostname !== 'script.google.com' ||
       !/^\/macros\/s\/[^/]+\/exec$/.test(target.pathname)) throw new Error('Invalid GAS URL');
+  const configured = process.env.GAS_WEB_APP_URL || process.env.GAS_WEBAPP_URL;
+  if (configured) {
+    const expected = new URL(configured);
+    if (expected.origin !== target.origin || expected.pathname !== target.pathname) throw new Error('GAS URL must match the server environment setting');
+  }
   const body = init.method === 'POST'
     ? JSON.parse(String(init.body || '{}'))
     : { action: 'rcProxyGet', query: Object.fromEntries(target.searchParams) };
@@ -661,18 +667,15 @@ app.get('/api/posts/:row/image', async (req, res) => {
     const admin = req.query.student !== '1' && await verifyAdminTokenWithGas(getCookieValue(req, ADMIN_COOKIE_NAME));
     if (!await visiblePostContext(`gas-row-${row}`, res, admin)) return;
 
-    const gasUrl =
-      gasConfigStore.webAppUrl ||
-      process.env.GAS_WEB_APP_URL ||
-      '';
+    const gasUrl = getGasUrl();
 
     if (!gasUrl) {
       return res.status(404).send('Image not found');
     }
 
-    const response = await gasFetch(
-      `${gasUrl}?action=getPostImage&row=${encodeURIComponent(row)}`
-    );
+    const imageQuery = new URLSearchParams({action: 'getPostImage', row});
+    if (admin) imageQuery.set('adminToken', getCookieValue(req, ADMIN_COOKIE_NAME));
+    const response = await gasFetch(`${gasUrl}?${imageQuery.toString()}`);
 
     const data = await response.json();
 
@@ -1366,6 +1369,7 @@ app.post('/api/gas/test-webhook', async (req, res) => {
       json = { raw: data };
     }
 
+    if (!response.ok || json?.success !== true) return res.status(502).json({ success: false, message: json?.message || 'GAS 연결 실패' });
     res.json({ success: true, message: 'GAS Web App 통신 성공!', data: json });
   } catch (err: any) {
     console.error('GAS webhook test failed:', err);
@@ -1385,7 +1389,8 @@ app.post('/api/gas/sync', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Google Apps Script Web App URL을 설정해주세요.' });
   }
 
-  const postsToSend = Array.isArray(posts) && posts.length > 0 ? posts : postsStore.filter((p) => !p.isDeleted);
+  const postsToSend = Array.isArray(posts) ? posts : [];
+  if (!postsToSend.length) return res.status(400).json({ success: false, message: '동기화할 게시글이 없습니다.' });
 
   try {
     const response = await gasFetch(targetUrl, {
@@ -1393,6 +1398,7 @@ app.post('/api/gas/sync', async (req, res) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action: 'syncPosts',
+        adminToken,
         sheetName: sheetName || gasConfigStore.sheetName || '독서챌린지_기록',
         posts: postsToSend,
         adminEmail: gasConfigStore.adminEmail,
@@ -1407,8 +1413,9 @@ app.post('/api/gas/sync', async (req, res) => {
       json = { raw: data };
     }
 
+    if (!response.ok || json?.success !== true) return res.status(502).json({ success: false, message: json?.message || 'GAS 동기화 실패' });
     gasConfigStore.lastSyncedAt = new Date().toISOString();
-    res.json({ success: true, count: postsToSend.length, data: json });
+    res.json({ success: true, count: json.count ?? 0 });
   } catch (err: any) {
     console.error('GAS sync error:', err);
     res.status(500).json({ success: false, message: '스프레드시트 동기화 실패: ' + (err.message || '네트워크 오류') });
