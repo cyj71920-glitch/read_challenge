@@ -1,4 +1,4 @@
-import type { ChallengeMonthInfo, ChallengeStatusType, AdminOverrideType } from '../types.ts';
+import type { ChallengeMonthInfo, ChallengeStatusType, AdminOverrideType } from '../types.js';
 
 export interface ChallengeStatusDetails {
   status: ChallengeStatusType; // 'active' | 'closed' | 'upcoming'

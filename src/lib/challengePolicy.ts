@@ -1,5 +1,5 @@
-import type { ChallengeMonthInfo, CommentItem, Post } from '../types.ts';
-import { getChallengeMonthStatus } from '../utils/challengeDate.ts';
+import type { ChallengeMonthInfo, CommentItem, Post } from '../types.js';
+import { getChallengeMonthStatus } from '../utils/challengeDate.js';
 
 export function publicChallenge(challenge: ChallengeMonthInfo): ChallengeMonthInfo {
   if (getChallengeMonthStatus(challenge).canViewMission) return challenge;
